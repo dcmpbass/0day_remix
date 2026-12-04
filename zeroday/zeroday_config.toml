@@ -1,0 +1,25 @@
+# v1.01 — Base retail CRT, C++ exception entry points, and present counter.
+setjmp_address = 0x82223C40
+longjmp_address = 0x82223800
+
+[analysis]
+# 0x821872D0 is the handler thunk for three 0x19930522 records.
+# 0x821901E0 handles the compiler's inline exception metadata.
+exception_handler_funcs = [0x821872D0, 0x821901E0]
+
+# Adjacent table starts at 0x820014E8. Index 4 is encoded as a
+# cross-function dispatch to the next registered entry (offset 0x42 * 4).
+[[switch_tables]]
+address = 0x82163C34
+register = 11
+labels = [
+  0x82163C68, 0x82163C68, 0x82163C68, 0x82163C68,
+  0x82163D40, 0x82163C68, 0x82163C68, 0x82163C68,
+  0x82163C68, 0x82163C38, 0x82163C68, 0x82163C68,
+  0x82163C38, 0x82163C38, 0x82163C38, 0x82163C38,
+]
+
+# Return from the sole VdSwap call in sub_8210BBB0.
+[[midasm_hook]]
+name = "ZerodayCountPresent"
+address = 0x8210BE54

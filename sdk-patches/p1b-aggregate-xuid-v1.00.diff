@@ -1,0 +1,16 @@
+# p1b-aggregate-xuid v1.00
+diff --git a/src/xam/xam_content_aggregate.cpp b/src/xam/xam_content_aggregate.cpp
+index 33c556c2..0123e791 100644
+--- a/src/xam/xam_content_aggregate.cpp
++++ b/src/xam/xam_content_aggregate.cpp
+@@ -105,7 +105,9 @@ u32 XamContentAggregateCreateEnumerator_entry(u64 xuid, u32 device_id, u32 conte
+         }
+       }
+ 
+-      if (profile_xuid != 0) {
++      // Also get common content (xuid=0), unless the caller already asked for xuid 0 above:
++      // listing it twice made every common item (e.g. saves) appear twice.
++      if (profile_xuid != 0 && xuid != 0) {
+         auto common_datas = CurrentXAM().GetContentManager().ListContent(
+             std::to_underlying(rex::xam::DummyDeviceID::kHDD), 0, content_type_enum, title_id);
+         for (const auto& content_data : common_datas) {

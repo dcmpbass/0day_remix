@@ -1,0 +1,20 @@
+# Game data: bring your own copy, never commit it
+game/
+*.xex
+*.xexp
+
+# Built by scripts/build_mac.sh
+rexglue-sdk/
+sdk/
+**/generated/
+**/out/
+
+# Saves, caches and logs
+run/
+*.log
+
+# Setup app environments
+.venv-setup/
+.venv-hd/
+
+.DS_Store

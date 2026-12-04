@@ -1,0 +1,11 @@
+# HD texture pack upscaler dependencies for tools/make_hd_pack.py.
+# Intel macOS (x86_64) requires Python 3.12 or older: PyTorch ended Intel Mac wheels after 2.2.2,
+# which also requires torchvision 0.17.x and NumPy 1.x.
+torch>=2.2,<2.3; sys_platform == "darwin" and platform_machine == "x86_64"
+torchvision>=0.17,<0.18; sys_platform == "darwin" and platform_machine == "x86_64"
+numpy>=1.24,<2; sys_platform == "darwin" and platform_machine == "x86_64"
+torch>=2.4,<3; sys_platform != "darwin" or platform_machine != "x86_64"
+torchvision>=0.17,<1; sys_platform != "darwin" or platform_machine != "x86_64"
+numpy>=1.24,<3; sys_platform != "darwin" or platform_machine != "x86_64"
+spandrel>=0.4.1,<0.5
+pillow>=11.2.1,<14

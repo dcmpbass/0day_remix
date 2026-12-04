@@ -1,0 +1,41 @@
+# p4 teardown guard v1.00: CurrentXAM() unwinds a leftover guest thread with rex::ThreadStop instead of a null deref after the title unloads; the mutant registry is never destroyed. Fixes an exit-time SIGSEGV in librexxam.
+diff --git a/src/base/threading_posix.cpp b/src/base/threading_posix.cpp
+index 4db27490..b3e01e72 100644
+--- a/src/base/threading_posix.cpp
++++ b/src/base/threading_posix.cpp
+@@ -873,7 +873,9 @@ class PosixCondition<Mutant> : public PosixConditionBase {
+   };
+ 
+   static MutantRegistry& Registry() {
+-    static MutantRegistry registry;
++    // Never destroyed: threads still running when exit() runs the static destructors walk it in AbandonOwnedBy as
++    // they finish, and a destroyed registry made them read freed memory.
++    static MutantRegistry& registry = *new MutantRegistry;
+     return registry;
+   }
+ 
+diff --git a/src/xam/xam_state.cpp b/src/xam/xam_state.cpp
+index 851e7b5e..6e6cc579 100644
+--- a/src/xam/xam_state.cpp
++++ b/src/xam/xam_state.cpp
+@@ -3,6 +3,7 @@
+ #include <atomic>
+ 
+ #include <rex/assert.h>
++#include <rex/platform/thread.h>
+ #include <rex/module.h>
+ #include <rex/logging/log_category.h>
+ #include <rex/xam/title_lifecycle.h>
+@@ -33,7 +34,11 @@ XAMState* FindCurrentXAM() {
+ 
+ XAMState& CurrentXAM() {
+   XAMState* state = FindCurrentXAM();
+-  REX_ASSERT(state != nullptr);
++  if (!state) {
++    // The title is unloading and its XAM state is gone, but this guest thread still runs (it outlived the unload's
++    // stop wait). Unwind it to its entry instead of dereferencing null.
++    throw rex::ThreadStop{};
++  }
+   return *state;
+ }
+ 

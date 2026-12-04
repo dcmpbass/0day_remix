@@ -1,0 +1,13 @@
+# p1a-manifest-stamp v1.00
+diff --git a/src/codegen/manifest.cpp b/src/codegen/manifest.cpp
+index 2d1795e4..d26b6c05 100644
+--- a/src/codegen/manifest.cpp
++++ b/src/codegen/manifest.cpp
+@@ -236,6 +236,7 @@ bool ManifestConfig::WriteSDKVersionStamp(const std::filesystem::path& path,
+   }
+ 
+   if (stamp_idx) {
++    // Preserve the mtime of an already stamped manifest so codegen stays up to date.
+     if (lines[*stamp_idx] == stamp_line) {
+       return true;
+     }

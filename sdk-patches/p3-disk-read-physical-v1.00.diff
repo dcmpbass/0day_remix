@@ -1,0 +1,72 @@
+# p3-disk-read-physical v1.00
+diff --git a/src/kernel/object/file_object.cpp b/src/kernel/object/file_object.cpp
+index c153d374..91d0c461 100644
+--- a/src/kernel/object/file_object.cpp
++++ b/src/kernel/object/file_object.cpp
+@@ -25,12 +25,46 @@
+ #include <rex/platform/sync.h>
+ 
+ #include <span>
++#include "kernel/categories.h"
++#include "kernel/settings_access.h"
+ #include "kernel/title_state.h"
+ 
+ namespace rex::kernel {
+ 
+ namespace {
+ 
++// sdk-diskread-fix v1.01 (v0.11.0 port of v1.00, 2026-11-14): whether a file read may write guest physical
++// memory [low, high] of `heap`. The data is written through the physical backing (TranslatePhysical), which
++// bypasses this view's host protection and stays mapped after release unless protect_on_release is set.
++// Physical memory is aliased by the 0xA0000000/0xC0000000/0xE0000000 views and the console DMAs file data
++// without consulting a view's page table, so only pages committed without write access are refused here.
++// Pages not committed in this view (released, or committed through another alias) are accepted;
++// *out_uncommitted reports them so the caller can log it.
++bool PhysicalRangeAcceptsRead(PhysicalHeap* heap, u32 low, u32 high, bool* out_uncommitted) {
++  *out_uncommitted = false;
++  const u64 page_mask = u64(heap->GetPageSize()) - 1;
++  u64 address = low & ~page_mask;
++  while (address <= high) {
++    HeapAllocation info;
++    if (!heap->QueryRegionInfo(u32(address), &info) || !info.region_size) {
++      return false;
++    }
++    if (info.state & kMemoryAllocationCommit) {
++      if (!(info.protect & kMemoryProtectRead) ||
++          !(info.protect & (kMemoryProtectWrite | kMemoryProtectWriteCombine))) {
++        return false;
++      }
++    } else {
++      if (GetRuntimeSettings().protect_on_release.Get()) {
++        return false;
++      }
++      *out_uncommitted = true;
++    }
++    address += info.region_size;
++  }
++  return true;
++}
++
+ void NotifyIOCompletionPorts(TitleRuntime& runtime, FileObject& file,
+                              IONotification& notification) {
+   std::vector<std::pair<u32, X_HANDLE>> ports;
+@@ -78,11 +112,17 @@ X_STATUS FileObject::ReadInternal(TitleRuntime& runtime, u32 buffer_address, u32
+             buffer_start_heap->GetHeapType() == kernel::HeapType::kGuestPhysical
+                 ? static_cast<rex::kernel::PhysicalHeap*>(buffer_start_heap)
+                 : nullptr;
++        bool uncommitted = false;
+         if (buffer_physical_heap &&
+-            buffer_physical_heap->QueryRangeAccess(buffer_address, buffer_guest_high_address) !=
+-                memory::PageAccess::kReadWrite) {
++            !PhysicalRangeAcceptsRead(buffer_physical_heap, buffer_address,
++                                      buffer_guest_high_address, &uncommitted)) {
+           result = X_STATUS_ACCESS_VIOLATION;
+         } else {
++          if (uncommitted) {
++            REXKRNL_WARN("FileObject::Read into {:08X}+{:#x}: pages not committed in this physical "
++                         "view, reading anyway",
++                         buffer_address, buffer_length);
++          }
+           auto read = file->Read(
+               std::span<u8>(buffer_physical_heap
+                                 ? memory->TranslatePhysical(

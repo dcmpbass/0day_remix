@@ -1,0 +1,10 @@
+# v1.01
+/generated/
+/out/
+/game/
+*.[xX][eE][xX]
+*.[iI][sS][oO]
+*.[iI][mM][gG]
+*.[iI][mM][aA][gG][eE]
+*.[pP][eE]
+*.[bB][iI][nN]

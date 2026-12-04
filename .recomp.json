@@ -1,0 +1,17 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "0 Day Attack on Earth",
+  "system": "Xbox 360",
+  "type": [
+    "recomp"
+  ],
+  "status": "in-progress",
+  "project": "0day_remix",
+  "toolchain": "rexglue",
+  "original": {
+    "region": "World",
+    "serial": "584109B7",
+    "revision": "0.0.1.2"
+  },
+  "notes": "Native port for Intel macOS and Linux x86_64, built with ReXGlue 0.13. Boots into live gameplay, targeting 60 fps (45-60 fps in gameplay on an RTX 3090); the London and Night Missions map packs load from the player's own add-ons. A matching decompilation (62.66% of code bytes, 5,293/6,581 functions as of December 3, 2026) is in progress separately and is not included in this repository yet."
+}

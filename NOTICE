@@ -1,0 +1,37 @@
+Third-party software notices (v1.00)
+
+This repository stores only its own files, the SDK patches in sdk-patches/ and the SDL controller database in
+third_party/. The build scripts download the ReXGlue SDK (BSD-3-Clause, https://github.com/rexglue/rexglue-sdk) at
+commit f160828d and build it on your machine, together with the libraries it bundles in its thirdparty/ folder.
+Each library keeps its own license file there. Not every library ends up in the game executable.
+
+| Library | License |
+|---|---|
+| ReXGlue SDK (Xenia-derived) | BSD-3-Clause |
+| FFmpeg (MP3, WMA Pro, WMA v2 and XMA audio decoders only) | LGPL-2.1-or-later |
+| libmspack | LGPL-2.1 |
+| SDL 3 | zlib |
+| glslang | BSD-3-Clause and others, see its LICENSE.txt |
+| Vulkan-Headers | Apache-2.0 or MIT |
+| Vulkan Memory Allocator | MIT |
+| Dear ImGui | MIT |
+| spdlog | MIT |
+| inja | MIT |
+| toml++ | MIT |
+| SIMDe | MIT |
+| RenderDoc in-app API header | MIT |
+| stb_image | MIT or public domain |
+| CLI11 | BSD-3-Clause |
+| Tracy | BSD-3-Clause |
+| ExCrypt | BSD-3-Clause |
+| TLSF | BSD-3-Clause |
+| xxHash | BSD-2-Clause |
+| DirectX Shader Compiler headers | University of Illinois/NCSA |
+| DXBC checksum (AMD, with RSA Data Security MD5 code) | see its source headers |
+| Catch2 (SDK tests only) | BSL-1.0 |
+| GNU binutils PowerPC disassembler (rexglue command-line tool only) | GPL-2.0-or-later |
+
+Also used:
+- third_party/sdl-gamecontrollerdb/: zlib, see the LICENSE file next to it.
+- tools/make_hd_pack.py downloads Real-ESRGAN models (BSD-3-Clause) and installs the Python packages listed in
+  requirements-hd.txt, each under its own license.

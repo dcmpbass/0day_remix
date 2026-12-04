@@ -1,0 +1,1309 @@
+# p6-texture-pack v1.01 - logs "texpack hit <file>" once per replacement, for hit counts. v1.00 - texture dump and replacement packs.
+diff --git a/src/gpu/xenos/CMakeLists.txt b/src/gpu/xenos/CMakeLists.txt
+index 958fff92..39cc06fc 100644
+--- a/src/gpu/xenos/CMakeLists.txt
++++ b/src/gpu/xenos/CMakeLists.txt
+@@ -12,6 +12,7 @@ set(REXGPU_XENOS_BASE_SOURCES
+     pipeline/render_target/cache.cpp
+     shared_memory.cpp
+     pipeline/texture/cache.cpp
++    pipeline/texture/texpack.cpp
+     host/imgui_overlay.cpp
+     host/surface.cpp
+     host/xenos_presentation.cpp
+@@ -163,6 +164,8 @@ set_target_properties(
+ )
+ target_compile_definitions(rexgpu-xenos-base PRIVATE REX_BUILDING_GPU_XENOS)
+ target_include_directories(rexgpu-xenos-base PRIVATE ${REXGPU_XENOS_INCLUDE_DIRS})
++# texpack: PNG replacements.
++target_include_directories(rexgpu-xenos-base SYSTEM PRIVATE ${REXGLUE_ROOT}/thirdparty/stb)
+ rex_target_pch(rexgpu-xenos-base ${REXGPU_XENOS_PCH_HEADERS})
+ target_link_libraries(rexgpu-xenos-base PUBLIC rexbase rexxenos rexgpu renderdoc xxHash::xxhash)
+ if (WIN32)
+diff --git a/src/gpu/xenos/pipeline/texture/cache.cpp b/src/gpu/xenos/pipeline/texture/cache.cpp
+index 49a4dcf1..3fb61b1c 100644
+--- a/src/gpu/xenos/pipeline/texture/cache.cpp
++++ b/src/gpu/xenos/pipeline/texture/cache.cpp
+@@ -17,6 +17,7 @@
+ #include <rex/chrono.h>
+ #include <rex/platform/perf.h>
+ #include "gpu/xenos/pipeline/texture/cache.h"
++#include "gpu/xenos/pipeline/texture/texpack.h"
+ #include <rex/xenos/texture.h>
+ #include <rex/xenos/register.h>
+ #include <rex/xenos/fetch.h>
+@@ -233,6 +234,8 @@ bool TextureCache::CommitPreparedTextureLoad(const PendingTextureLoad& pending_l
+   }
+ 
+   Texture& texture = *pending_load.texture;
++  // texpack: rehashed on every load, so rewritten textures fall back to guest data.
++  texture.SetReplacementIndex(0);
+   TextureKey texture_key = texture.GetKey();
+   if (texture_key.scaled_resolve) {
+     // Padding not yet touched by a resolve counts in the texture size, so it must be resident.
+@@ -251,6 +254,10 @@ bool TextureCache::CommitPreparedTextureLoad(const PendingTextureLoad& pending_l
+     return false;
+   }
+ 
++  if (texture_pack_) {
++    UpdateTextureReplacement(texture);
++  }
++
+   // Scaled resolves are watched too, to detect CPU reuse of the memory.
+   texture.UpdateAndWatch(GetSharedMemory().AcquireLock());
+   texture.LogAction("Loaded");
+@@ -266,6 +273,7 @@ void TextureCache::RequestTextures(u32 used_texture_mask) {
+   }
+ 
+   u32 bindings_changed = 0;
++  u32 replacement_candidates = 0;
+   std::vector<PendingTextureLoad> pending_texture_loads;
+   std::vector<PendingSharedMemoryRange> pending_shared_memory_ranges;
+   auto queue_pending_texture_load = [&](Texture* texture) {
+@@ -341,9 +349,10 @@ void TextureCache::RequestTextures(u32 used_texture_mask) {
+         binding.texture_signed = nullptr;
+       }
+     } else {
+-      if (key_changed) {
++      if (key_changed || (texture_pack_ && any_sign_is_signed != any_sign_was_signed)) {
+         binding.texture = FindOrCreateTexture(binding.key);
+         load_unsigned_data = true;
++        replacement_candidates |= index_bit;
+       }
+       binding.texture_signed = nullptr;
+     }
+@@ -382,11 +391,110 @@ void TextureCache::RequestTextures(u32 used_texture_mask) {
+       }
+     }
+   }
++  // texpack: binds replacements once the loads above have hashed the textures. Bindings
++  // with signed components keep the guest data.
++  if (texture_pack_) {
++    while (rex::bit_scan_forward(replacement_candidates, &index)) {
++      replacement_candidates &= ~(UINT32_C(1) << index);
++      TextureBinding& binding = texture_bindings_[index];
++      if (!binding.texture || xenos::HasSignedComponent(binding.swizzled_signs)) {
++        continue;
++      }
++      Texture* replacement_texture = FindOrCreateReplacementTexture(*binding.texture);
++      if (replacement_texture) {
++        // The guest texture stays watched and loaded for rehashing, so it is kept alive too.
++        binding.texture->MarkAsUsed();
++        binding.texture = replacement_texture;
++      }
++    }
++  }
+   if (bindings_changed) {
+     UpdateHostTextureBindings(bindings_changed);
+   }
+ }
+ 
++void TextureCache::InitializeTexturePack(u32 title_id, IPhysicalMemory& memory) {
++  std::filesystem::path dump_dir;
++  if (settings_.texture_dump.Get()) {
++    dump_dir = settings_.texture_dump_dir.Get();
++  }
++  std::filesystem::path replace_dir = settings_.texture_replace_dir.Get();
++  if (dump_dir.empty() && replace_dir.empty()) {
++    return;
++  }
++  texture_pack_ = std::make_unique<texpack::TexturePack>(title_id, memory, dump_dir, replace_dir);
++}
++
++void TextureCache::UpdateTextureReplacement(Texture& texture) {
++  const TextureKey& key = texture.GetKey();
++  const xenos::GuestTextureLayout& guest_layout = texture.GetGuestLayout();
++  u32 base_size = texture.GetGuestBaseSize();
++  u32 mips_size = texture.GetGuestMipsSize();
++  // Only single 2D textures with the base level outside the packed mip tail. Scaled resolves,
++  // separate signed data and anything 3D, stacked or cube keep the guest data.
++  if (key.scaled_resolve || key.signed_separate ||
++      key.dimension != xenos::DataDimension::k2DOrStacked || key.depth_or_array_size_minus_1 ||
++      !base_size || guest_layout.packed_level == 0 ||
++      !texpack::TexturePack::IsFormatSupported(key.format)) {
++    return;
++  }
++  {
++    // Resolve and memexport destinations are render output, not assets.
++    SharedMemory& shared_memory = GetSharedMemory();
++    auto watch_lock = shared_memory.AcquireLock();
++    if (shared_memory.IsRangeWrittenByGPU(watch_lock, key.base_page << 12, base_size) ||
++        (mips_size &&
++         shared_memory.IsRangeWrittenByGPU(watch_lock, key.mip_page << 12, mips_size))) {
++      return;
++    }
++  }
++  texpack::GuestTexture guest;
++  guest.width = key.GetWidth();
++  guest.height = key.GetHeight();
++  guest.format = key.format;
++  guest.endianness = key.endianness;
++  guest.tiled = key.tiled;
++  guest.base_row_pitch_bytes = guest_layout.base.row_pitch_bytes;
++  guest.base_address = key.base_page << 12;
++  guest.base_size = base_size;
++  guest.mips_address = key.mip_page << 12;
++  guest.mips_size = mips_size;
++  texture.SetReplacementIndex(texture_pack_->OnGuestTextureLoaded(guest));
++}
++
++TextureCache::Texture* TextureCache::FindOrCreateReplacementTexture(Texture& guest_texture) {
++  u32 replacement_index = guest_texture.GetReplacementIndex();
++  if (!replacement_index) {
++    return nullptr;
++  }
++  TextureKey key = guest_texture.GetKey();
++  key.replacement = replacement_index;
++  auto found_texture_it = textures_.find(key);
++  if (found_texture_it != textures_.end()) {
++    return found_texture_it->second.get();
++  }
++  std::unique_ptr<Texture> new_texture;
++  std::optional<texpack::Replacement> replacement =
++      texture_pack_->Load(replacement_index - 1, key.GetWidth(), key.GetHeight());
++  u32 max_host_width_height = GetMaxHostTextureWidthHeight(key.dimension);
++  if (replacement && replacement->width <= max_host_width_height &&
++      replacement->height <= max_host_width_height) {
++    new_texture = CreateReplacementTexture(key, *replacement);
++  }
++  if (!new_texture) {
++    key.LogAction("Failed to replace");
++    texture_pack_->MarkFailed(replacement_index - 1);
++    guest_texture.SetReplacementIndex(0);
++    return nullptr;
++  }
++  REX_ASSERT(new_texture->GetKey() == key);
++  Texture* texture = textures_.emplace(key, std::move(new_texture)).first->second.get();
++  REX_PROFILE_PLOT("gpu/texture_cache/textures", textures_.size());
++  texture->LogAction("Replaced");
++  texture_pack_->MarkUsed(replacement_index - 1);
++  return texture;
++}
++
+ const char* TextureCache::TextureKey::GetLogDimensionName(xenos::DataDimension dimension) {
+   switch (dimension) {
+     case xenos::DataDimension::k1D:
+diff --git a/src/gpu/xenos/pipeline/texture/cache.h b/src/gpu/xenos/pipeline/texture/cache.h
+index c1bd5bae..ece79119 100644
+--- a/src/gpu/xenos/pipeline/texture/cache.h
++++ b/src/gpu/xenos/pipeline/texture/cache.h
+@@ -35,6 +35,11 @@
+ 
+ namespace rex::gpu {
+ 
++namespace texpack {
++class TexturePack;
++struct Replacement;
++}  // namespace texpack
++
+ /**
+  * Manages host copies of guest textures, untiling and converting format and endianness from the
+  * shared memory, and handling invalidation.
+@@ -106,6 +111,14 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
+ 
+   virtual void RequestTextures(u32 used_texture_mask);
+ 
++  /**
++   * Starts texture dumping and replacement when the settings ask for either. Called once after
++   * creation; without it the cache behaves as before.
++   *
++   * @param memory Guest physical memory, read to hash and dump textures.
++   */
++  void InitializeTexturePack(u32 title_id, IPhysicalMemory& memory);
++
+   // Active textures are those of the latest RequestTextures call.
+ 
+   u32 GetActiveTextureHostSwizzle(u32 fetch_constant_index) const {
+@@ -148,7 +161,9 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
+ 
+     u32 scaled_resolve : 1;
+     u32 is_valid : 1;
+-    u32 padding : 30;
++    // texpack: replacement index plus 1 for a replacement texture, 0 for guest data.
++    u32 replacement : 24;
++    u32 padding : 6;
+ 
+     TextureKey() { Invalidate(); }
+     void Invalidate() {
+@@ -193,6 +208,10 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
+     bool IsForceLoad3DTiling() const { return force_load_3d_tiling_; }
+     void SetForceLoad3DTiling(bool force) { force_load_3d_tiling_ = force; }
+ 
++    // texpack: replacement index plus 1 found by the latest load, 0 for none.
++    u32 GetReplacementIndex() const { return replacement_index_; }
++    void SetReplacementIndex(u32 replacement_index) { replacement_index_ = replacement_index; }
++
+     u64 GetLastUsageSubmissionIndex() const { return last_usage_submission_index_; }
+     u64 GetLastUsageTime() const { return last_usage_time_; }
+     static constexpr u32 kOutdatedBitBase = UINT32_C(1) << 0;
+@@ -238,6 +257,7 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
+     Texture* used_next_;
+     bool in_usage_list_;
+     bool force_load_3d_tiling_ = false;
++    u32 replacement_index_ = 0;
+ 
+     // Accessed within the global critical region to synchronize with shared memory.
+     bool base_outdated_ = false;
+@@ -405,6 +425,17 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
+    */
+   virtual std::unique_ptr<Texture> CreateTexture(TextureKey key) = 0;
+ 
++  /**
++   * Creates a texture with exactly this key, which has a nonzero replacement, holding the
++   * replacement instead of guest data, and queues the upload.
++   *
++   * @return New texture, or null if the backend or the replacement format is unsupported.
++   */
++  virtual std::unique_ptr<Texture> CreateReplacementTexture(
++      TextureKey /*key*/, const texpack::Replacement& /*replacement*/) {
++    return nullptr;
++  }
++
+   /**
+    * Finds or creates the texture for the key. Recreation after a failure should be attempted
+    * occasionally.
+@@ -466,6 +497,11 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
+                           size_t& pending_range_count_out);
+   bool CommitPreparedTextureLoad(const PendingTextureLoad& pending_load);
+ 
++  /** Hashes a texture just loaded from guest memory and records its replacement, if any. */
++  void UpdateTextureReplacement(Texture& texture);
++  /** Returns the replacement texture of a guest texture, or null to use the guest data. */
++  Texture* FindOrCreateReplacementTexture(Texture& guest_texture);
++
+   void UpdateTexturesTotalHostMemoryUsage(u64 add, u64 subtract);
+ 
+   static void WatchCallback(void* context, void* data, u64 argument, bool invalidated_by_gpu);
+@@ -525,6 +561,8 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
+ 
+   std::array<TextureBinding, xenos::kTextureFetchConstantCount> texture_bindings_;
+   u32 texture_bindings_in_sync_ = 0;
++
++  std::unique_ptr<texpack::TexturePack> texture_pack_;
+ };
+ 
+ }  // namespace rex::gpu
+diff --git a/src/gpu/xenos/pipeline/texture/texpack.cpp b/src/gpu/xenos/pipeline/texture/texpack.cpp
+new file mode 100644
+index 00000000..4fd01a12
+--- /dev/null
++++ b/src/gpu/xenos/pipeline/texture/texpack.cpp
+@@ -0,0 +1,529 @@
++/**
++ * @file        gpu/xenos/pipeline/texture/texpack.cpp
++ * @brief       Texture dump and replacement for HD texture packs
++ *
++ * @copyright   Copyright (c) 2026 ReXGlue contributors
++ *              All rights reserved.
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++
++#include <algorithm>
++#include <bit>
++#include <climits>
++#include <cstring>
++#include <format>
++#include <fstream>
++#include <span>
++#include <system_error>
++#include <utility>
++
++#include <xxhash.h>
++
++#include <rex/logging/log_category.h>
++#include <rex/xenos/texture.h>
++#include "gpu/xenos/physical_memory.h"
++#include "gpu/xenos/pipeline/texture/texpack.h"
++
++#define STB_IMAGE_STATIC
++#define STB_IMAGE_IMPLEMENTATION
++#define STBI_ONLY_PNG
++#define STBI_NO_STDIO
++#include <stb_image.h>
++
++namespace rex::gpu::texpack {
++
++namespace {
++
++struct DdsPixelFormat {
++  u32 size;
++  u32 flags;
++  u32 four_cc;
++  u32 rgb_bit_count;
++  u32 r_mask;
++  u32 g_mask;
++  u32 b_mask;
++  u32 a_mask;
++};
++static_assert(sizeof(DdsPixelFormat) == 32);
++
++struct DdsHeader {
++  u32 size;
++  u32 flags;
++  u32 height;
++  u32 width;
++  u32 pitch_or_linear_size;
++  u32 depth;
++  u32 mip_map_count;
++  u32 reserved1[11];
++  DdsPixelFormat ddspf;
++  u32 caps;
++  u32 caps2;
++  u32 caps3;
++  u32 caps4;
++  u32 reserved2;
++};
++static_assert(sizeof(DdsHeader) == 124);
++
++struct DdsHeaderDx10 {
++  u32 dxgi_format;
++  u32 resource_dimension;
++  u32 misc_flag;
++  u32 array_size;
++  u32 misc_flags2;
++};
++static_assert(sizeof(DdsHeaderDx10) == 20);
++
++constexpr u32 MakeFourCC(char a, char b, char c, char d) {
++  return u32(u8(a)) | (u32(u8(b)) << 8) | (u32(u8(c)) << 16) | (u32(u8(d)) << 24);
++}
++
++constexpr char kDdsMagic[4] = {'D', 'D', 'S', ' '};
++constexpr u32 kDdsdCaps = 0x1;
++constexpr u32 kDdsdHeight = 0x2;
++constexpr u32 kDdsdWidth = 0x4;
++constexpr u32 kDdsdPitch = 0x8;
++constexpr u32 kDdsdPixelFormat = 0x1000;
++constexpr u32 kDdsdMipMapCount = 0x20000;
++constexpr u32 kDdsdLinearSize = 0x80000;
++constexpr u32 kDdpfAlphaPixels = 0x1;
++constexpr u32 kDdpfFourCC = 0x4;
++constexpr u32 kDdpfRgb = 0x40;
++constexpr u32 kDdsCapsTexture = 0x1000;
++constexpr u32 kDdsCaps2Cubemap = 0x200;
++constexpr u32 kDdsCaps2Volume = 0x200000;
++constexpr u32 kDx10ResourceDimensionTexture2D = 3;
++constexpr u32 kDx10MiscTextureCube = 0x4;
++
++/** The DDS FourCC of a dumped guest format, 0 for uncompressed RGBA8. */
++u32 GetDumpFourCC(xenos::TextureFormat format) {
++  switch (format) {
++    case xenos::TextureFormat::k_DXT1:
++      return MakeFourCC('D', 'X', 'T', '1');
++    case xenos::TextureFormat::k_DXT2_3:
++      return MakeFourCC('D', 'X', 'T', '3');
++    case xenos::TextureFormat::k_DXT4_5:
++      return MakeFourCC('D', 'X', 'T', '5');
++    case xenos::TextureFormat::k_DXN:
++      return MakeFourCC('A', 'T', 'I', '2');
++    default:
++      return 0;
++  }
++}
++
++std::optional<Format> GetDx10Format(u32 dxgi_format) {
++  switch (dxgi_format) {
++    case 28:  // R8G8B8A8_UNORM
++    case 29:  // R8G8B8A8_UNORM_SRGB, same bits, the guest shader applies its own gamma.
++      return Format::kRGBA8;
++    case 87:  // B8G8R8A8_UNORM
++    case 91:  // B8G8R8A8_UNORM_SRGB
++      return Format::kBGRA8;
++    case 71:  // BC1_UNORM
++    case 72:  // BC1_UNORM_SRGB
++      return Format::kBC1;
++    case 74:  // BC2_UNORM
++    case 75:  // BC2_UNORM_SRGB
++      return Format::kBC2;
++    case 77:  // BC3_UNORM
++    case 78:  // BC3_UNORM_SRGB
++      return Format::kBC3;
++    case 83:  // BC5_UNORM
++      return Format::kBC5;
++    case 98:  // BC7_UNORM
++    case 99:  // BC7_UNORM_SRGB
++      return Format::kBC7;
++    default:
++      return std::nullopt;
++  }
++}
++
++std::optional<Replacement> ParseDds(std::span<const u8> file) {
++  size_t offset = sizeof(kDdsMagic) + sizeof(DdsHeader);
++  if (file.size() < offset || std::memcmp(file.data(), kDdsMagic, sizeof(kDdsMagic))) {
++    return std::nullopt;
++  }
++  DdsHeader header;
++  std::memcpy(&header, file.data() + sizeof(kDdsMagic), sizeof(header));
++  if (header.size != sizeof(DdsHeader) || header.ddspf.size != sizeof(DdsPixelFormat) ||
++      (header.caps2 & (kDdsCaps2Cubemap | kDdsCaps2Volume))) {
++    return std::nullopt;
++  }
++  std::optional<Format> format;
++  const DdsPixelFormat& ddspf = header.ddspf;
++  if (ddspf.flags & kDdpfFourCC) {
++    switch (ddspf.four_cc) {
++      case MakeFourCC('D', 'X', 'T', '1'):
++        format = Format::kBC1;
++        break;
++      case MakeFourCC('D', 'X', 'T', '2'):
++      case MakeFourCC('D', 'X', 'T', '3'):
++        format = Format::kBC2;
++        break;
++      case MakeFourCC('D', 'X', 'T', '4'):
++      case MakeFourCC('D', 'X', 'T', '5'):
++        format = Format::kBC3;
++        break;
++      case MakeFourCC('A', 'T', 'I', '2'):
++      case MakeFourCC('B', 'C', '5', 'U'):
++        format = Format::kBC5;
++        break;
++      case MakeFourCC('D', 'X', '1', '0'): {
++        if (file.size() < offset + sizeof(DdsHeaderDx10)) {
++          return std::nullopt;
++        }
++        DdsHeaderDx10 header_dx10;
++        std::memcpy(&header_dx10, file.data() + offset, sizeof(header_dx10));
++        offset += sizeof(header_dx10);
++        if (header_dx10.resource_dimension != kDx10ResourceDimensionTexture2D ||
++            header_dx10.array_size != 1 || (header_dx10.misc_flag & kDx10MiscTextureCube)) {
++          return std::nullopt;
++        }
++        format = GetDx10Format(header_dx10.dxgi_format);
++      } break;
++      default:
++        break;
++    }
++  } else if ((ddspf.flags & kDdpfRgb) && (ddspf.flags & kDdpfAlphaPixels) &&
++             ddspf.rgb_bit_count == 32 && ddspf.g_mask == 0x0000FF00 &&
++             ddspf.a_mask == 0xFF000000) {
++    if (ddspf.r_mask == 0x000000FF && ddspf.b_mask == 0x00FF0000) {
++      format = Format::kRGBA8;
++    } else if (ddspf.r_mask == 0x00FF0000 && ddspf.b_mask == 0x000000FF) {
++      format = Format::kBGRA8;
++    }
++  }
++  if (!format) {
++    return std::nullopt;
++  }
++
++  Replacement replacement;
++  replacement.width = header.width;
++  replacement.height = header.height;
++  replacement.format = *format;
++  replacement.mip_count =
++      (header.flags & kDdsdMipMapCount) && header.mip_map_count ? header.mip_map_count : 1;
++  constexpr u32 kMaxDdsDimension = xenos::kTexture2DCubeMaxWidthHeight * 8;
++  if (!replacement.width || !replacement.height || replacement.width > kMaxDdsDimension ||
++      replacement.height > kMaxDdsDimension ||
++      replacement.mip_count > u32(std::bit_width(std::max(replacement.width, replacement.height)))) {
++    return std::nullopt;
++  }
++  size_t data_size = 0;
++  size_t remaining = file.size() - offset;
++  for (u32 level = 0; level < replacement.mip_count; ++level) {
++    size_t level_size = replacement.GetLevelSize(level);
++    if (level_size > remaining - data_size) {
++      return std::nullopt;
++    }
++    data_size += level_size;
++  }
++  replacement.data.assign(file.begin() + offset, file.begin() + offset + data_size);
++  return replacement;
++}
++
++std::optional<Replacement> DecodePng(std::span<const u8> file) {
++  if (file.size() > size_t(INT_MAX)) {
++    return std::nullopt;
++  }
++  int width, height, channels;
++  stbi_uc* pixels =
++      stbi_load_from_memory(file.data(), int(file.size()), &width, &height, &channels, 4);
++  if (!pixels) {
++    return std::nullopt;
++  }
++  Replacement replacement;
++  replacement.width = u32(width);
++  replacement.height = u32(height);
++  replacement.mip_count = 1;
++  replacement.format = Format::kRGBA8;
++  replacement.data.assign(pixels, pixels + size_t(width) * size_t(height) * 4);
++  stbi_image_free(pixels);
++  return replacement;
++}
++
++std::string GetLowercaseExtension(const std::filesystem::path& path) {
++  std::string extension = path.extension().string();
++  std::ranges::transform(extension, extension.begin(),
++                         [](char c) { return char(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c); });
++  return extension;
++}
++
++}  // namespace
++
++size_t Replacement::GetLevelSize(u32 level) const {
++  size_t level_width = std::max(width >> level, UINT32_C(1));
++  size_t level_height = std::max(height >> level, UINT32_C(1));
++  switch (format) {
++    case Format::kBC1:
++      return ((level_width + 3) / 4) * ((level_height + 3) / 4) * 8;
++    case Format::kBC2:
++    case Format::kBC3:
++    case Format::kBC5:
++    case Format::kBC7:
++      return ((level_width + 3) / 4) * ((level_height + 3) / 4) * 16;
++    default:
++      return level_width * level_height * 4;
++  }
++}
++
++TexturePack::TexturePack(u32 title_id, IPhysicalMemory& memory,
++                         const std::filesystem::path& dump_dir,
++                         const std::filesystem::path& replace_dir)
++    : title_id_(title_id), memory_(memory), dump_dir_(dump_dir) {
++  std::error_code error;
++  if (!replace_dir.empty()) {
++    for (auto it = std::filesystem::recursive_directory_iterator(
++             replace_dir, std::filesystem::directory_options::skip_permission_denied, error);
++         !error && it != std::filesystem::recursive_directory_iterator(); it.increment(error)) {
++      if (!it->is_regular_file(error)) {
++        continue;
++      }
++      std::string extension = GetLowercaseExtension(it->path());
++      if (extension != ".dds" && extension != ".png") {
++        continue;
++      }
++      std::string key = it->path().stem().string();
++      auto [found_it, inserted] = entry_indices_.try_emplace(key, u32(entries_.size()));
++      if (inserted) {
++        if (entries_.size() >= kMaxReplacements) {
++          entry_indices_.erase(found_it);
++          REXGPU_WARN("texpack: More than {} replacement files, the rest are ignored",
++                      kMaxReplacements);
++          break;
++        }
++        entries_.push_back({it->path()});
++        entry_prefixes_.insert(key.substr(0, key.rfind('_')));
++      } else if (extension == ".dds") {
++        // DDS keeps its mips and block compression, so it wins over PNG.
++        entries_[found_it->second].path = it->path();
++      }
++    }
++    if (error) {
++      REXGPU_ERROR("texpack: Failed to index {}: {}", replace_dir.string(), error.message());
++    }
++    REXGPU_INFO("texpack: {} replacement textures in {}", entries_.size(), replace_dir.string());
++  }
++
++  if (!dump_dir_.empty()) {
++    error.clear();
++    std::filesystem::create_directories(dump_dir_, error);
++    if (!error) {
++      for (auto it = std::filesystem::directory_iterator(dump_dir_, error);
++           !error && it != std::filesystem::directory_iterator(); it.increment(error)) {
++        if (GetLowercaseExtension(it->path()) == ".dds") {
++          dumped_keys_.insert(it->path().stem().string());
++        }
++      }
++    }
++    if (error) {
++      REXGPU_ERROR("texpack: Dump directory {} is unusable: {}", dump_dir_.string(),
++                   error.message());
++      dump_dir_.clear();
++    } else {
++      dump_thread_ = std::jthread([this](std::stop_token stop) { DumpWorker(std::move(stop)); });
++      REXGPU_INFO("texpack: Dumping textures to {}, {} already there", dump_dir_.string(),
++                  dumped_keys_.size());
++    }
++  }
++}
++
++TexturePack::~TexturePack() = default;
++
++bool TexturePack::IsFormatSupported(xenos::TextureFormat format) {
++  return format == xenos::TextureFormat::k_8_8_8_8 || GetDumpFourCC(format) != 0;
++}
++
++u32 TexturePack::OnGuestTextureLoaded(const GuestTexture& guest) {
++  std::string prefix = std::format("{:08X}_{}x{}_{}", title_id_, guest.width, guest.height,
++                                   xenos::FormatInfo::Get(guest.format)->name);
++  bool dump = !dump_dir_.empty();
++  if (!dump && !entry_prefixes_.contains(prefix)) {
++    return 0;
++  }
++
++  const u8* base = GetPhysicalForRead(memory_, guest.base_address, guest.base_size);
++  const u8* mips =
++      guest.mips_size ? GetPhysicalForRead(memory_, guest.mips_address, guest.mips_size) : nullptr;
++  if (!base || (guest.mips_size && !mips)) {
++    return 0;
++  }
++  XXH64_state_t* hash_state = XXH64_createState();
++  if (!hash_state) {
++    return 0;
++  }
++  XXH64_reset(hash_state, 0);
++  XXH64_update(hash_state, base, guest.base_size);
++  if (mips) {
++    XXH64_update(hash_state, mips, guest.mips_size);
++  }
++  std::string key = std::format("{}_{:016X}", prefix, XXH64_digest(hash_state));
++  XXH64_freeState(hash_state);
++
++  if (dump && !dumped_keys_.contains(key)) {
++    u32& address_dumps = dumps_per_address_[guest.base_address];
++    if (address_dumps < kDumpsPerAddressMax && QueueDump(key, guest)) {
++      dumped_keys_.insert(key);
++      if (++address_dumps == kDumpsPerAddressMax) {
++        REXGPU_INFO("texpack: Texture at 0x{:08X} changes often, no more dumps from it",
++                    guest.base_address);
++      }
++    }
++  }
++
++  auto found_it = entry_indices_.find(key);
++  if (found_it == entry_indices_.end() || entries_[found_it->second].failed) {
++    return 0;
++  }
++  return found_it->second + 1;
++}
++
++void TexturePack::MarkUsed(u32 index) {
++  Entry& entry = entries_[index];
++  if (!entry.used) {
++    entry.used = true;
++    REXGPU_INFO("texpack hit {}", entry.path.filename().string());
++  }
++}
++
++std::optional<Replacement> TexturePack::Load(u32 index, u32 guest_width,
++                                             u32 guest_height) const {
++  const std::filesystem::path& path = entries_[index].path;
++  std::ifstream stream(path, std::ios::binary | std::ios::ate);
++  if (!stream) {
++    REXGPU_ERROR("texpack: Failed to read {}", path.string());
++    return std::nullopt;
++  }
++  std::streampos file_size = stream.tellg();
++  if (file_size < 0 || !stream.seekg(0)) {
++    REXGPU_ERROR("texpack: Failed to read {}", path.string());
++    return std::nullopt;
++  }
++  std::vector<u8> file(static_cast<size_t>(file_size));
++  if (!file.empty() && !stream.read(reinterpret_cast<char*>(file.data()), file_size)) {
++    REXGPU_ERROR("texpack: Failed to read {}", path.string());
++    return std::nullopt;
++  }
++  std::optional<Replacement> replacement =
++      GetLowercaseExtension(path) == ".png" ? DecodePng(file) : ParseDds(file);
++  if (!replacement) {
++    REXGPU_ERROR("texpack: {} is not a supported 2D DDS or PNG", path.string());
++    return std::nullopt;
++  }
++  u32 scale = replacement->width / guest_width;
++  if (scale < 1 || scale > 8 || replacement->width != guest_width * scale ||
++      replacement->height != guest_height * scale) {
++    REXGPU_ERROR("texpack: {} is {}x{}, not 1 to 8 times the guest {}x{}", path.string(),
++                 replacement->width, replacement->height, guest_width, guest_height);
++    return std::nullopt;
++  }
++  return replacement;
++}
++
++bool TexturePack::QueueDump(const std::string& key, const GuestTexture& guest) {
++  const u8* base = GetPhysicalForRead(memory_, guest.base_address, guest.base_size);
++  if (!base) {
++    return false;
++  }
++  {
++    std::lock_guard lock(dump_mutex_);
++    if (dump_queue_bytes_ + guest.base_size > kDumpQueueMaxBytes) {
++      return false;
++    }
++    dump_queue_.push_back({key, guest, std::vector<u8>(base, base + guest.base_size)});
++    dump_queue_bytes_ += guest.base_size;
++  }
++  dump_cv_.notify_one();
++  return true;
++}
++
++void TexturePack::DumpWorker(std::stop_token stop) {
++  std::unique_lock lock(dump_mutex_);
++  // Returns when stopping with the queue drained.
++  while (dump_cv_.wait(lock, stop, [this] { return !dump_queue_.empty(); })) {
++    DumpJob job = std::move(dump_queue_.front());
++    dump_queue_.pop_front();
++    dump_queue_bytes_ -= job.base.size();
++    lock.unlock();
++    WriteDump(job);
++    lock.lock();
++  }
++}
++
++void TexturePack::WriteDump(const DumpJob& job) const {
++  const GuestTexture& guest = job.guest;
++  const xenos::FormatInfo* format_info = xenos::FormatInfo::Get(guest.format);
++  u32 bytes_per_block = format_info->GetBytesPerBlock();
++  u32 bytes_per_block_log2 = u32(std::countr_zero(bytes_per_block));
++  u32 width_blocks = (guest.width + format_info->block_width - 1) / format_info->block_width;
++  u32 height_blocks = (guest.height + format_info->block_height - 1) / format_info->block_height;
++  u32 pitch_blocks = guest.base_row_pitch_bytes / bytes_per_block;
++
++  // Untiled and byte swapped to the layout the host load shaders produce, which DDS stores as is.
++  std::vector<u8> texels(size_t(width_blocks) * height_blocks * bytes_per_block);
++  for (u32 y = 0; y < height_blocks; ++y) {
++    for (u32 x = 0; x < width_blocks; ++x) {
++      size_t source_offset =
++          guest.tiled ? size_t(xenos::GetTiledOffset2D(i32(x), i32(y), pitch_blocks,
++                                                       bytes_per_block_log2))
++                      : size_t(y) * guest.base_row_pitch_bytes + size_t(x) * bytes_per_block;
++      if (source_offset + bytes_per_block > job.base.size()) {
++        REXGPU_ERROR("texpack: {} runs past its guest data, not dumped", job.key);
++        return;
++      }
++      xenos::CopySwapBlock(guest.endianness,
++                           texels.data() + (size_t(y) * width_blocks + x) * bytes_per_block,
++                           job.base.data() + source_offset, bytes_per_block);
++    }
++  }
++
++  DdsHeader header = {};
++  header.size = sizeof(DdsHeader);
++  header.flags = kDdsdCaps | kDdsdHeight | kDdsdWidth | kDdsdPixelFormat;
++  header.height = guest.height;
++  header.width = guest.width;
++  header.mip_map_count = 1;
++  header.ddspf.size = sizeof(DdsPixelFormat);
++  header.caps = kDdsCapsTexture;
++  u32 four_cc = GetDumpFourCC(guest.format);
++  if (four_cc) {
++    header.flags |= kDdsdLinearSize;
++    header.pitch_or_linear_size = u32(texels.size());
++    header.ddspf.flags = kDdpfFourCC;
++    header.ddspf.four_cc = four_cc;
++  } else {
++    header.flags |= kDdsdPitch;
++    header.pitch_or_linear_size = guest.width * 4;
++    header.ddspf.flags = kDdpfRgb | kDdpfAlphaPixels;
++    header.ddspf.rgb_bit_count = 32;
++    header.ddspf.r_mask = 0x000000FF;
++    header.ddspf.g_mask = 0x0000FF00;
++    header.ddspf.b_mask = 0x00FF0000;
++    header.ddspf.a_mask = 0xFF000000;
++  }
++
++  // Written under a temporary name so an interrupted dump is never indexed as complete.
++  std::filesystem::path path = dump_dir_ / (job.key + ".dds");
++  std::filesystem::path temporary_path = dump_dir_ / (job.key + ".dds.tmp");
++  {
++    std::ofstream stream(temporary_path, std::ios::binary | std::ios::trunc);
++    stream.write(kDdsMagic, sizeof(kDdsMagic));
++    stream.write(reinterpret_cast<const char*>(&header), sizeof(header));
++    stream.write(reinterpret_cast<const char*>(texels.data()), std::streamsize(texels.size()));
++    stream.close();
++    if (!stream) {
++      REXGPU_ERROR("texpack: Failed to write {}", temporary_path.string());
++      std::error_code remove_error;
++      std::filesystem::remove(temporary_path, remove_error);
++      return;
++    }
++  }
++  std::error_code error;
++  std::filesystem::rename(temporary_path, path, error);
++  if (error) {
++    REXGPU_ERROR("texpack: Failed to rename {}: {}", temporary_path.string(), error.message());
++  }
++}
++
++}  // namespace rex::gpu::texpack
+diff --git a/src/gpu/xenos/pipeline/texture/texpack.h b/src/gpu/xenos/pipeline/texture/texpack.h
+new file mode 100644
+index 00000000..8b93a56e
+--- /dev/null
++++ b/src/gpu/xenos/pipeline/texture/texpack.h
+@@ -0,0 +1,159 @@
++/**
++ * @file        gpu/xenos/pipeline/texture/texpack.h
++ * @brief       Texture dump and replacement for HD texture packs
++ *
++ * @copyright   Copyright (c) 2026 ReXGlue contributors
++ *              All rights reserved.
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++
++#pragma once
++
++#include <condition_variable>
++#include <cstddef>
++#include <deque>
++#include <filesystem>
++#include <mutex>
++#include <optional>
++#include <stop_token>
++#include <string>
++#include <thread>
++#include <unordered_map>
++#include <unordered_set>
++#include <vector>
++
++#include <rex/guest.h>
++#include <rex/types.h>
++#include <rex/xenos/format.h>
++
++namespace rex::gpu::texpack {
++
++/** Host formats a replacement can hold, each uploaded without CPU conversion. */
++enum class Format : u8 {
++  kBC1,
++  kBC2,
++  kBC3,
++  kBC5,
++  kBC7,
++  kRGBA8,
++  kBGRA8,
++};
++
++/** A replacement file read into memory, levels tightly packed from the largest. */
++struct Replacement {
++  u32 width = 0;
++  u32 height = 0;
++  u32 mip_count = 0;
++  Format format = Format::kRGBA8;
++  std::vector<u8> data;
++
++  /** Returns the size in bytes of a level. */
++  size_t GetLevelSize(u32 level) const;
++};
++
++/** A 2D guest texture with one layer, as the texture cache loaded it. */
++struct GuestTexture {
++  u32 width;
++  u32 height;
++  xenos::TextureFormat format;
++  xenos::Endian endianness;
++  bool tiled;
++  u32 base_row_pitch_bytes;
++  u32 base_address;
++  u32 base_size;
++  u32 mips_address;
++  u32 mips_size; /**< 0 without mips. */
++};
++
++/**
++ * Dumps guest textures once as DDS files and finds replacements for them in a pack directory. Both
++ * use the key <title id>_<width>x<height>_<format>_<XXH64 of the base and mip guest bytes>, which
++ * is also the file name without the extension.
++ */
++class TexturePack {
++ public:
++  /** Replacement indices plus 1 must fit the 24 bit replacement field of texture keys. */
++  static constexpr u32 kMaxReplacements = (UINT32_C(1) << 24) - 2;
++
++  /**
++   * Indexes the replacement directory and starts the dump worker.
++   *
++   * @param dump_dir Directory for dumps, empty to not dump.
++   * @param replace_dir Directory searched recursively for .dds and .png files, empty to not
++   *                    replace.
++   */
++  TexturePack(u32 title_id, IPhysicalMemory& memory, const std::filesystem::path& dump_dir,
++              const std::filesystem::path& replace_dir);
++  ~TexturePack();
++
++  /** Reports whether textures of the guest format can be dumped and replaced. */
++  static bool IsFormatSupported(xenos::TextureFormat format);
++
++  /**
++   * Hashes a loaded guest texture, queues its dump once when dumping is on and looks up its
++   * replacement. The texture cache calls it on every load, so rewritten textures are hashed again.
++   *
++   * @return The replacement index plus 1, or 0 when none matches.
++   */
++  u32 OnGuestTextureLoaded(const GuestTexture& guest);
++
++  /**
++   * Reads a replacement file and checks that it is an integer multiple of 1 to 8 of the guest
++   * size, with the same scale along both axes.
++   *
++   * @param index The replacement index plus 1 from OnGuestTextureLoaded, minus 1.
++   */
++  std::optional<Replacement> Load(u32 index, u32 guest_width, u32 guest_height) const;
++
++  /** Stops OnGuestTextureLoaded from returning a replacement that failed to load or upload. */
++  void MarkFailed(u32 index) { entries_[index].failed = true; }
++
++  /** Logs "texpack hit <file>" the first time a replacement is bound, for hit counts. */
++  void MarkUsed(u32 index);
++
++ private:
++  /** Dumps queued and not yet written are capped, further textures are retried on later loads. */
++  static constexpr size_t kDumpQueueMaxBytes = size_t(256) << 20;
++  /** Dumps per base address, limiting textures rewritten every frame such as video. */
++  static constexpr u32 kDumpsPerAddressMax = 32;
++
++  struct Entry {
++    std::filesystem::path path;
++    bool failed = false;
++    bool used = false;
++  };
++
++  struct DumpJob {
++    std::string key;
++    GuestTexture guest;
++    std::vector<u8> base; /**< Copy of the guest base level bytes. */
++  };
++
++  bool QueueDump(const std::string& key, const GuestTexture& guest);
++  void DumpWorker(std::stop_token stop);
++  void WriteDump(const DumpJob& job) const;
++
++  u32 title_id_;
++  IPhysicalMemory& memory_;
++  std::filesystem::path dump_dir_;
++
++  std::vector<Entry> entries_;
++  std::unordered_map<std::string, u32> entry_indices_;
++  /** Keys without the hash, to skip hashing textures no replacement can match. */
++  std::unordered_set<std::string> entry_prefixes_;
++
++  // Render thread only.
++  std::unordered_set<std::string> dumped_keys_;
++  std::unordered_map<u32, u32> dumps_per_address_;
++
++  std::mutex dump_mutex_;
++  std::condition_variable_any dump_cv_;
++  std::deque<DumpJob> dump_queue_;
++  size_t dump_queue_bytes_ = 0;
++  /** Last, so it stops and drains the queue before the members it uses are destroyed. */
++  std::jthread dump_thread_;
++};
++
++}  // namespace rex::gpu::texpack
+diff --git a/src/gpu/xenos/shared_memory.cpp b/src/gpu/xenos/shared_memory.cpp
+index 05ec0ffd..cf917337 100644
+--- a/src/gpu/xenos/shared_memory.cpp
++++ b/src/gpu/xenos/shared_memory.cpp
+@@ -279,6 +279,30 @@ bool SharedMemory::IsRangeValid(const ScopeGuard&, u32 start, u32 length) const
+   return true;
+ }
+ 
++bool SharedMemory::IsRangeWrittenByGPU(const ScopeGuard&, u32 start, u32 length) const {
++  if (length == 0 || start >= kBufferSize) {
++    return false;
++  }
++  length = std::min(length, kBufferSize - start);
++  u32 page_first = start >> page_size_log2_;
++  u32 page_last = (start + length - 1) >> page_size_log2_;
++  u32 block_first = page_first >> 6;
++  u32 block_last = page_last >> 6;
++  for (u32 i = block_first; i <= block_last; ++i) {
++    u64 range_bits = UINT64_MAX;
++    if (i == block_first) {
++      range_bits &= ~((static_cast<u64>(1) << (page_first & 63)) - 1);
++    }
++    if (i == block_last && (page_last & 63) != 63) {
++      range_bits &= (static_cast<u64>(1) << ((page_last & 63) + 1)) - 1;
++    }
++    if (system_page_flags_valid_and_gpu_written_[i] & range_bits) {
++      return true;
++    }
++  }
++  return false;
++}
++
+ bool SharedMemory::AllocateSparseHostGPUMemoryRange([[maybe_unused]] u32 offset_allocations,
+                                                     [[maybe_unused]] u32 length_allocations) {
+   REX_ASSERT_ALWAYS(
+diff --git a/src/gpu/xenos/shared_memory.h b/src/gpu/xenos/shared_memory.h
+index a6ea2531..7b9a92cc 100644
+--- a/src/gpu/xenos/shared_memory.h
++++ b/src/gpu/xenos/shared_memory.h
+@@ -123,6 +123,14 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
+    */
+   bool IsRangeValid(const ScopeGuard& lock, u32 start, u32 length) const;
+ 
++  /**
++   * Returns true when any page of the range holds GPU written data, such as a resolve or a
++   * memexport, that the CPU has not overwritten since.
++   *
++   * @param lock The lock from AcquireLock, held by the caller.
++   */
++  bool IsRangeWrittenByGPU(const ScopeGuard& lock, u32 start, u32 length) const;
++
+  protected:
+   SharedMemory(IPhysicalMemory& memory, IPhysicalWriteWatch& watch);
+   /** Implementations call it from their initialization. */
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index c78959be..533299e2 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -930,6 +930,7 @@ bool VulkanCommandProcessor::SetupContext() {
+   if (!texture_cache_) {
+     REXGPU_FAIL(false, "Failed to initialize the texture cache");
+   }
++  texture_cache_->InitializeTexturePack(title_info_.title_id, physical_memory_);
+ 
+   VkDescriptorPoolSize descriptor_pool_sizes[1];
+   descriptor_pool_sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+diff --git a/src/gpu/xenos/vulkan/texture_cache.cpp b/src/gpu/xenos/vulkan/texture_cache.cpp
+index c1c61d10..922b9ddd 100644
+--- a/src/gpu/xenos/vulkan/texture_cache.cpp
++++ b/src/gpu/xenos/vulkan/texture_cache.cpp
+@@ -24,6 +24,7 @@
+ #include "gpu/xenos/vulkan/command_processor.h"
+ #include "gpu/xenos/vulkan/deferred_command_buffer.h"
+ #include "gpu/xenos/vulkan/texture_cache.h"
++#include "gpu/xenos/pipeline/texture/texpack.h"
+ #include <rex/math.h>
+ #include "gpu/xenos/host/vulkan/vulkan_mem_alloc.h"
+ #include "gpu/xenos/host/vulkan/ui_sampler.h"
+@@ -431,12 +432,26 @@ VulkanTextureCache::~VulkanTextureCache() {
+ 
+   // Destroy all textures before VMA, which allocated their memory.
+   DestroyAllTextures(true);
++  for (const ReplacementStagingBuffer& staging : replacement_staging_buffers_) {
++    vmaDestroyBuffer(vma_allocator_, staging.buffer, staging.allocation);
++  }
+ 
+   if (vma_allocator_ != VK_NULL_HANDLE) {
+     vmaDestroyAllocator(vma_allocator_);
+   }
+ }
+ 
++void VulkanTextureCache::CompletedSubmissionUpdated(u64 completed_submission_index) {
++  TextureCache::CompletedSubmissionUpdated(completed_submission_index);
++
++  while (!replacement_staging_buffers_.empty() &&
++         replacement_staging_buffers_.front().submission_index <= completed_submission_index) {
++    const ReplacementStagingBuffer& staging = replacement_staging_buffers_.front();
++    vmaDestroyBuffer(vma_allocator_, staging.buffer, staging.allocation);
++    replacement_staging_buffers_.pop_front();
++  }
++}
++
+ void VulkanTextureCache::BeginSubmission(u64 new_submission_index) {
+   TextureCache::BeginSubmission(new_submission_index);
+ 
+@@ -1125,6 +1140,127 @@ std::unique_ptr<TextureCache::Texture> VulkanTextureCache::CreateTexture(Texture
+   return std::make_unique<VulkanTexture>(*this, key, image, allocation);
+ }
+ 
++std::unique_ptr<TextureCache::Texture> VulkanTextureCache::CreateReplacementTexture(
++    TextureKey key, const texpack::Replacement& replacement) {
++  VkFormat format;
++  switch (replacement.format) {
++    case texpack::Format::kBC1:
++      format = VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
++      break;
++    case texpack::Format::kBC2:
++      format = VK_FORMAT_BC2_UNORM_BLOCK;
++      break;
++    case texpack::Format::kBC3:
++      format = VK_FORMAT_BC3_UNORM_BLOCK;
++      break;
++    case texpack::Format::kBC5:
++      format = VK_FORMAT_BC5_UNORM_BLOCK;
++      break;
++    case texpack::Format::kBC7:
++      format = VK_FORMAT_BC7_UNORM_BLOCK;
++      break;
++    case texpack::Format::kRGBA8:
++      format = VK_FORMAT_R8G8B8A8_UNORM;
++      break;
++    case texpack::Format::kBGRA8:
++      format = VK_FORMAT_B8G8R8A8_UNORM;
++      break;
++    default:
++      return nullptr;
++  }
++  const gpu::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
++  VkFormatProperties format_properties;
++  vulkan_device->GetVulkanInstance()->GetFunctions().vkGetPhysicalDeviceFormatProperties(
++      vulkan_device->GetPhysicalDevice(), format, &format_properties);
++  constexpr VkFormatFeatureFlags kLinearFilterFeatures =
++      VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
++  if ((format_properties.optimalTilingFeatures & kLinearFilterFeatures) != kLinearFilterFeatures) {
++    return nullptr;
++  }
++
++  VkBufferCreateInfo staging_create_info = {};
++  staging_create_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
++  staging_create_info.size = replacement.data.size();
++  staging_create_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
++  staging_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++  VmaAllocationCreateInfo staging_allocation_create_info = {};
++  staging_allocation_create_info.flags =
++      VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
++  staging_allocation_create_info.usage = VMA_MEMORY_USAGE_AUTO;
++  VkBuffer staging_buffer;
++  VmaAllocation staging_allocation;
++  VmaAllocationInfo staging_allocation_info;
++  if (vmaCreateBuffer(vma_allocator_, &staging_create_info, &staging_allocation_create_info,
++                      &staging_buffer, &staging_allocation, &staging_allocation_info)) {
++    return nullptr;
++  }
++  std::memcpy(staging_allocation_info.pMappedData, replacement.data.data(),
++              replacement.data.size());
++  vmaFlushAllocation(vma_allocator_, staging_allocation, 0, VK_WHOLE_SIZE);
++  // Queued before the image exists, so every exit below frees it once the submission completes.
++  replacement_staging_buffers_.push_back(
++      {command_processor_.GetCurrentSubmission(), staging_buffer, staging_allocation});
++
++  VkImageCreateInfo image_create_info = {};
++  image_create_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
++  image_create_info.imageType = VK_IMAGE_TYPE_2D;
++  image_create_info.format = format;
++  image_create_info.extent.width = replacement.width;
++  image_create_info.extent.height = replacement.height;
++  image_create_info.extent.depth = 1;
++  image_create_info.mipLevels = replacement.mip_count;
++  image_create_info.arrayLayers = 1;
++  image_create_info.samples = VK_SAMPLE_COUNT_1_BIT;
++  image_create_info.tiling = VK_IMAGE_TILING_OPTIMAL;
++  image_create_info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
++  image_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++  image_create_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++  VmaAllocationCreateInfo allocation_create_info = {};
++  allocation_create_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
++  VkImage image;
++  VmaAllocation allocation;
++  if (vmaCreateImage(vma_allocator_, &image_create_info, &allocation_create_info, &image,
++                     &allocation, nullptr)) {
++    return nullptr;
++  }
++  auto texture = std::make_unique<VulkanTexture>(*this, key, image, allocation);
++  texture->SetReplacementFormat(format);
++
++  VkPipelineStageFlags src_stage_mask, dst_stage_mask;
++  VkAccessFlags src_access_mask, dst_access_mask;
++  VkImageLayout old_layout, new_layout;
++  GetTextureUsageMasks(texture->SetUsage(VulkanTexture::Usage::kTransferDestination),
++                       src_stage_mask, src_access_mask, old_layout);
++  GetTextureUsageMasks(VulkanTexture::Usage::kTransferDestination, dst_stage_mask,
++                       dst_access_mask, new_layout);
++  command_processor_.PushImageMemoryBarrier(image, gpu::vulkan::objects::BuildSubresourceRange(),
++                                            src_stage_mask, dst_stage_mask, src_access_mask,
++                                            dst_access_mask, old_layout, new_layout);
++  command_processor_.SubmitBarriers(true);
++  VkBufferImageCopy* copy_regions =
++      command_processor_.GetDeferredCommandBuffer().CmdVkCopyBufferToImageEmplace(
++          staging_buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, replacement.mip_count);
++  VkDeviceSize level_offset = 0;
++  for (u32 level = 0; level < replacement.mip_count; ++level) {
++    VkBufferImageCopy& copy_region = copy_regions[level];
++    copy_region.bufferOffset = level_offset;
++    copy_region.bufferRowLength = 0;
++    copy_region.bufferImageHeight = 0;
++    copy_region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++    copy_region.imageSubresource.mipLevel = level;
++    copy_region.imageSubresource.baseArrayLayer = 0;
++    copy_region.imageSubresource.layerCount = 1;
++    copy_region.imageOffset.x = 0;
++    copy_region.imageOffset.y = 0;
++    copy_region.imageOffset.z = 0;
++    copy_region.imageExtent.width = std::max(replacement.width >> level, UINT32_C(1));
++    copy_region.imageExtent.height = std::max(replacement.height >> level, UINT32_C(1));
++    copy_region.imageExtent.depth = 1;
++    level_offset += replacement.GetLevelSize(level);
++  }
++  return texture;
++}
++
+ bool VulkanTextureCache::CommitScaledResolveMemory(u32 start_unscaled, u32 length_unscaled,
+                                                    u32 length_scaled_alignment_log2) {
+   u64 start_scaled, length_scaled;
+@@ -1765,6 +1901,9 @@ VkImageView VulkanTextureCache::VulkanTexture::GetView(bool is_signed, u32 host_
+   const HostFormatPair& host_format_pair = vulkan_texture_cache.GetHostFormatPair(GetKey());
+   VkFormat format =
+       (is_signed ? host_format_pair.format_signed : host_format_pair.format_unsigned).format;
++  if (replacement_format_ != VK_FORMAT_UNDEFINED) {
++    format = is_signed ? VK_FORMAT_UNDEFINED : replacement_format_;
++  }
+   if (format == VK_FORMAT_UNDEFINED) {
+     return VK_NULL_HANDLE;
+   }
+diff --git a/src/gpu/xenos/vulkan/texture_cache.h b/src/gpu/xenos/vulkan/texture_cache.h
+index 170aa3cf..263e7a37 100644
+--- a/src/gpu/xenos/vulkan/texture_cache.h
++++ b/src/gpu/xenos/vulkan/texture_cache.h
+@@ -12,6 +12,7 @@
+ #pragma once
+ 
+ #include <array>
++#include <deque>
+ #include <memory>
+ #include <unordered_map>
+ #include <utility>
+@@ -78,6 +79,7 @@ class VulkanTextureCache final : public TextureCache {
+ 
+   ~VulkanTextureCache();
+ 
++  void CompletedSubmissionUpdated(u64 completed_submission_index) override;
+   void BeginSubmission(u64 new_submission_index) override;
+   void BeginFrame() override;
+   void EndFrame();
+@@ -148,6 +150,8 @@ class VulkanTextureCache final : public TextureCache {
+   u32 GetMaxHostTextureDepthOrArraySize(xenos::DataDimension dimension) const override;
+ 
+   std::unique_ptr<Texture> CreateTexture(TextureKey key) override;
++  std::unique_ptr<Texture> CreateReplacementTexture(
++      TextureKey key, const texpack::Replacement& replacement) override;
+ 
+   bool CommitScaledResolveMemory(u32 start_unscaled, u32 length_unscaled,
+                                  u32 length_scaled_alignment_log2 = 0) override;
+@@ -220,6 +224,8 @@ class VulkanTextureCache final : public TextureCache {
+     }
+ 
+     VkImageView GetView(bool is_signed, u32 host_swizzle, bool is_array = true);
++    // texpack: a replacement has its own format, and only unsigned views.
++    void SetReplacementFormat(VkFormat format) { replacement_format_ = format; }
+     VkImageView GetOrCreate3DAs2DImageView(bool is_signed, u32 host_swizzle);
+ 
+    private:
+@@ -268,6 +274,7 @@ class VulkanTextureCache final : public TextureCache {
+     VmaAllocation allocation_;
+ 
+     Usage usage_ = Usage::kUndefined;
++    VkFormat replacement_format_ = VK_FORMAT_UNDEFINED;
+ 
+     std::unordered_map<ViewKey, VkImageView, ViewKey::Hasher> views_;
+     std::unique_ptr<VulkanTexture> texture_3d_as_2d_;
+@@ -385,6 +392,14 @@ class VulkanTextureCache final : public TextureCache {
+   std::vector<u64> scaled_resolve_sparse_allocated_;
+   bool scaled_resolve_last_usage_write_ = false;
+   std::pair<u64, u64> scaled_resolve_last_written_range_{0, 0};
++
++  // texpack: upload buffers freed when the submission copying from them completes.
++  struct ReplacementStagingBuffer {
++    u64 submission_index;
++    VkBuffer buffer;
++    VmaAllocation allocation;
++  };
++  std::deque<ReplacementStagingBuffer> replacement_staging_buffers_;
+ };
+ 
+ }  // namespace rex::gpu::vulkan
+diff --git a/src/gpu/xenos/xenos_settings.h b/src/gpu/xenos/xenos_settings.h
+index a07bc2c2..af8491cf 100644
+--- a/src/gpu/xenos/xenos_settings.h
++++ b/src/gpu/xenos/xenos_settings.h
+@@ -102,6 +102,15 @@ class XenosSettings : public SettingOwner {
+   REX_SETTING(bool, direct_host_resolve, true,
+               "Resolve from host render targets to shared memory when possible");
+   REX_SETTING(bool, texture_3d_to_2d, true, "Sample 3D textures as 2D textures");
++  REX_SETTING(bool, texture_dump, false,
++              "Dump each unique 2D guest texture once as DDS, named by its content key",
++              kRequiresRestart);
++  REX_SETTING(std::string, texture_dump_dir, "texture_dump", "Directory for texture dumps",
++              kRequiresRestart);
++  REX_SETTING(std::string, texture_replace_dir, "",
++              "Directory of replacement DDS or PNG textures named by dump key, up to 8 times the "
++              "guest size. Empty disables replacement",
++              kRequiresRestart);
+ 
+  protected:
+   XenosSettings() : SettingOwner("gpu.xenos") {}
