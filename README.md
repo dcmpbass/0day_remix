@@ -50,6 +50,7 @@ On first run it creates `.venv-setup/` inside this folder and installs PySide6 t
    ```
    If you already have the game extracted somewhere else, `game` can be a symlink to that folder (link the whole folder, not just `default.xex`).
 3. Run the build script again. It generates the recompiled code from your copy and builds the game into `zeroday/out/build/<platform>/`.
+   After you update this repository, run the build script again: when `sdk-patches/` changed, it rebuilds the SDK from scratch first.
 4. Play: double-click `Play 0 Day.command` on macOS, or run `./play.sh` on Linux. Saves and logs go to `run/`. `ZERODAY_FULLSCREEN=1` starts fullscreen.
 
 ### Map packs (optional)

@@ -1,0 +1,53 @@
+# p7-thread-name-lock v1.00 - serialize host thread startup naming with guest renames (KernelThread::SetName); fixes an intermittent startup double free. From the shared remix SDK patch set.
+diff --git a/include/rex/kernel/object/kernel_thread.h b/include/rex/kernel/object/kernel_thread.h
+--- a/include/rex/kernel/object/kernel_thread.h
++++ b/include/rex/kernel/object/kernel_thread.h
+@@ -159,7 +159,10 @@
+     return GetAddressSpace()->TranslateVirtual<T*>(guest_object_ptr_);
+   }
+ 
+-  const std::string& GetName() const { return thread_name_; }
++  std::string GetName() const {
++    std::lock_guard lock(thread_lock_);
++    return thread_name_;
++  }
+ 
+   /**
+    * Returns the thread name without allocating or locking, for a crash report, cut to 63
+@@ -338,7 +341,7 @@
+   /** True when Suspend could not stop the thread, which suspends itself at its next CheckStop. */
+   std::atomic<bool> suspend_deferred_{false};
+ 
+-  std::mutex thread_lock_; /**< Guards thread_name_, crash_name_ and the host thread name. */
++  mutable std::mutex thread_lock_; /**< Guards thread_name_, crash_name_ and the host thread name. */
+ 
+   std::unique_ptr<rex::platform::Thread> thread_ = nullptr;
+   rex::platform::Fiber* main_fiber_ = nullptr;
+diff --git a/src/kernel/kernel_thread.cpp b/src/kernel/kernel_thread.cpp
+--- a/src/kernel/kernel_thread.cpp
++++ b/src/kernel/kernel_thread.cpp
+@@ -473,9 +473,12 @@
+ 
+     rex::platform::SetCallerThreadID(GetHandle());
+ 
+-    thread_->SetName(thread_name_);
+-
+-    REX_PROFILE_THREAD(thread_name_.c_str());
++    {
++      // Guest renames may arrive as soon as the registry publishes this thread.
++      std::lock_guard lock(thread_lock_);
++      thread_->SetName(thread_name_);
++      REX_PROFILE_THREAD(thread_name_.c_str());
++    }
+     REX_PERF_INC("active_threads");
+ 
+     current_thread_tls = this;
+@@ -633,7 +636,7 @@
+ 
+ int KernelThread::Execute() {
+   REXSYS_DEV("Execute thid {} (handle={:08X}, '{}', native={:08X})", thread_id_, GetHandle(),
+-             thread_name_, thread_->GetSystemID());
++             GetName(), thread_->GetSystemID());
+ 
+   thread_state_->GetContext()->fpscr.InitHost();
+   CheckStop();

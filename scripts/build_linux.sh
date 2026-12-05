@@ -1,5 +1,5 @@
 #!/bin/bash
-# build_linux.sh v1.03 — refuses any default.xex but the base release (SHA-256 check) and title update patches (default.xexp). v1.02 — an interrupted clone/patch step starts over (.patched marker). v1.01 — builds the SDK first and asks for the game only then (so rexglue vfs dump can extract it). v1.00 — build the patched ReXGlue SDK and 0 Day Attack on Earth on Linux (x86_64).
+# build_linux.sh v1.04 — rebuilds the SDK from scratch when sdk-patches/ changes (patch set ID in .patched). v1.03 — refuses any default.xex but the base release (SHA-256 check) and title update patches (default.xexp). v1.02 — an interrupted clone/patch step starts over (.patched marker). v1.01 — builds the SDK first and asks for the game only then (so rexglue vfs dump can extract it). v1.00 — build the patched ReXGlue SDK and 0 Day Attack on Earth on Linux (x86_64).
 # Clang 20+, lld 20.x (lld 21+ breaks C++ exception unwinding in this SDK),
 # CMake 3.25+, Ninja, Python 3, pkg-config, git, and the X11/Wayland/Vulkan/audio dev packages.
 # Overrides: CC, CXX, REX_LLD, JOBS (defaults to nproc), CFLAGS, CXXFLAGS, LDFLAGS.
@@ -117,17 +117,18 @@ C_FLAGS="-march=x86-64-v2${CFLAGS:+ $CFLAGS}"
 CXX_FLAGS="-march=x86-64-v2${CXXFLAGS:+ $CXXFLAGS}"
 LD_FLAGS="-fuse-ld=$LLD${LDFLAGS:+ $LDFLAGS}"
 
-# A source tree counts as ready only after every patch applied (.patched), so an interrupted clone or patch step
-# starts over cleanly instead of building a half-patched SDK.
-if [ ! -x "$SDK/bin/rexglue" ] && [ ! -f "$SRC/.patched" ]; then
-  rm -rf "$SRC"
+# .patched holds the ID of the patch set the source tree was patched with, written only after every patch applied.
+# A missing or different ID (an interrupted clone/patch step, or updated sdk-patches/) rebuilds the SDK from scratch.
+patch_id=$(cat "$ROOT"/sdk-patches/*.diff | sha256sum | cut -d' ' -f1)
+if [ "$(cat "$SRC/.patched" 2>/dev/null)" != "$patch_id" ]; then
+  rm -rf "$SRC" "$SDK"
   git clone https://github.com/rexglue/rexglue-sdk.git "$SRC"
   git -C "$SRC" checkout --quiet "$SDK_COMMIT"
   git -C "$SRC" submodule update --init --recursive
   for patch in "$ROOT"/sdk-patches/*.diff; do
     git -C "$SRC" apply "$patch"
   done
-  touch "$SRC/.patched"
+  echo "$patch_id" > "$SRC/.patched"
 fi
 
 if [ ! -x "$SDK/bin/rexglue" ]; then
