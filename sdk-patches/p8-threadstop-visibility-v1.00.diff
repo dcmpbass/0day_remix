@@ -1,0 +1,17 @@
+# p8-threadstop-visibility v1.00 - export rex::ThreadStop's type info (REX_API) so a thread stop thrown in one SDK library is caught in another under libc++ (macOS); fixes an abort when the game quits. From the shared remix SDK patch set.
+diff --git a/include/rex/platform/thread.h b/include/rex/platform/thread.h
+--- a/include/rex/platform/thread.h
++++ b/include/rex/platform/thread.h
+@@ -352,8 +352,10 @@
+ 
+ namespace rex {
+ 
+-/** Unwinds a thread that runs recompiled code to its entry when it stops or exits. */
+-struct ThreadStop {
++/** Unwinds a thread that runs recompiled code to its entry when it stops or exits. Default
++ * visibility gives every shared library one type identity, so a stop thrown in one module (for
++ * example an inline call.h check in XAM or the title) matches the catch in the kernel. */
++struct REX_API ThreadStop {
+   i32 exit_code = 0;
+ };
+ 
